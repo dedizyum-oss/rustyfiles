@@ -19,6 +19,7 @@ mod tests {
         assert!(!god_mode_note().is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn explorer_is_left_to_show_it() {
         // a namespace without a list a file manager can show: the sidebar entry hands it to Explorer

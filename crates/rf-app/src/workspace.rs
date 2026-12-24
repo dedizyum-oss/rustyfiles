@@ -9764,7 +9764,7 @@ impl Workspace {
                 let god = Location::Shell { parsing: crate::god_mode::GOD_MODE.to_string(), name: t!("God Mode").to_string() };
                 let active = cur == god;
                 let row = self.sidebar_item("sb-god".into(), L::Settings, p.text_secondary, t!("God Mode").to_string(), god, active, false, None, p, cx, &[]);
-                col = col.child(div().id("sb-god-tip").tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::god_mode::god_mode_note()).build(w, cx)).child(row));
+                col = col.child(div().id("sb-god-tip").tooltip(|_, cx| rf_ui::tooltip::label(crate::god_mode::god_mode_note(), cx)).child(row));
             }
             for (i, (name, target)) in network.into_iter().enumerate() {
                 let loc = Location::Path(target);

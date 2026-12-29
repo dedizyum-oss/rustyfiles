@@ -121,9 +121,14 @@ pub struct Shared {
     clip_until: AtomicU64,
     /// Ctrl+Shift+Esc is ours: it opens the HyperTask add-on instead of Windows' Task Manager (a setting, off unless asked for).
     task_manager_on: AtomicBool,
+    /// The volume keys are ours beside Explorer, so that its volume pop-up does not come up (a setting, off unless asked for).
+    volume_on: AtomicBool,
     /// Alt+` (the key above Tab) is left to the program in front: it does not open the switcher (a setting, off unless asked for;
     /// issue 4712). An open switcher still steps with it.
     grave_left: AtomicBool,
+    /// Win+Shift+S / Win+V are left to other programs (see [`Shared::snip_left`], [`Shared::win_v_left`]).
+    snip_left: AtomicBool,
+    win_v_left: AtomicBool,
     log_only: AtomicBool,
     fullscreen: AtomicBool,
     /// A remote-desktop client is in front (issue 4182): Alt+Tab and the Windows key are the remote computer's.
@@ -138,6 +143,10 @@ pub struct Shared {
     believed: AtomicU8,
     /// Set when the interface closes a held chord after seeing Alt up on the keyboard: the callback clears its held Alt flags on its next event.
     forget_alt: AtomicBool,
+    /// Set when the heartbeat sees both Windows keys up while the layer believed one remained down (released in an out-of-reach
+    /// window, on the secure desktop, or in an upstream hook): the callback clears its held Win state on its next event without
+    /// reinstalling and reordering the hook chain.
+    forget_win: AtomicBool,
     /// The chord is open as a HELD one (the layer believes Alt is down and a switcher is up): written by the callback after each
     /// event, read at the beats, which compare it with the keyboard's own state of Alt.
     chord_held: AtomicBool,
@@ -167,7 +176,10 @@ impl Shared {
             search_on: AtomicBool::new(false),
             panels_on: AtomicU8::new(0),
             task_manager_on: AtomicBool::new(false),
+            volume_on: AtomicBool::new(false),
             grave_left: AtomicBool::new(false),
+            snip_left: AtomicBool::new(false),
+            win_v_left: AtomicBool::new(false),
             clip_until: AtomicU64::new(0),
             log_only: AtomicBool::new(log_only),
             fullscreen: AtomicBool::new(false),
@@ -177,6 +189,7 @@ impl Shared {
             open_seq: AtomicU32::new(0),
             believed: AtomicU8::new(0),
             forget_alt: AtomicBool::new(false),
+            forget_win: AtomicBool::new(false),
             chord_held: AtomicBool::new(false),
             mask_failed: AtomicU32::new(0),
             hook_events: AtomicU64::new(0),
@@ -241,6 +254,13 @@ impl Shared {
         self.believed.fetch_and(!2, Ordering::Relaxed);
         self.forget_alt.store(true, Ordering::Release);
         self.chord_closed(((n & 0xFFFF) as u16).max(1));
+    }
+
+    /// Clears a stale believed-down Windows key from the heartbeat side without reinstalling the hook (the callback clears its
+    /// internal Windows-key state on its next event).
+    pub fn release_stale_win(&self) {
+        self.believed.fetch_and(!1, Ordering::Relaxed);
+        self.forget_win.store(true, Ordering::Release);
     }
 
     /// Whether the chord is open as a held one, as the callback last left it.
@@ -334,6 +354,15 @@ impl Shared {
         self.task_manager_on.store(on, Ordering::Relaxed);
     }
 
+    pub fn volume_on(&self) -> bool {
+        self.volume_on.load(Ordering::Relaxed)
+    }
+
+    /// The volume keys are to be taken ([`Shared::volume_on`]).
+    pub fn set_volume(&self, on: bool) {
+        self.volume_on.store(on, Ordering::Relaxed);
+    }
+
     pub fn grave_left(&self) -> bool {
         self.grave_left.load(Ordering::Relaxed)
     }
@@ -341,6 +370,23 @@ impl Shared {
     /// Alt+` is to be left to the program in front ([`Shared::grave_left`]).
     pub fn set_grave_left(&self, on: bool) {
         self.grave_left.store(on, Ordering::Relaxed);
+    }
+
+    /// With the chords ours (no Explorer): Win+Shift+S passes to a screenshot program all the same (issue 4296).
+    pub fn snip_left(&self) -> bool {
+        self.snip_left.load(Ordering::Relaxed)
+    }
+
+    /// The same for Win+V and a clipboard manager (issue 4296). Our own clipboard history has a switch of its own, and takes Win+V
+    /// while that is on.
+    pub fn win_v_left(&self) -> bool {
+        self.win_v_left.load(Ordering::Relaxed)
+    }
+
+    /// Which of the two chords are left to other programs ([`Shared::snip_left`], [`Shared::win_v_left`]).
+    pub fn set_chords_left(&self, snip: bool, win_v: bool) {
+        self.snip_left.store(snip, Ordering::Relaxed);
+        self.win_v_left.store(win_v, Ordering::Relaxed);
     }
 
     /// Win+A and Win+N are to be taken ([`Shared::panel_on`]).
@@ -511,6 +557,10 @@ impl Shared {
 
     pub fn take_forget_alt(&self) -> bool {
         self.forget_alt.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_forget_win(&self) -> bool {
+        self.forget_win.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_chord_held(&self, held: bool) {

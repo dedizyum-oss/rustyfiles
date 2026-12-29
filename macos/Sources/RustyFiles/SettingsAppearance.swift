@@ -126,6 +126,13 @@ extension AppSettings {
         set { store(newValue, "alternatingRows") }
     }
 
+    /// Settings › Appearance › Extend stripes to empty space: keeps alternating row stripes going
+    /// below the last item in Details, Columns and List views (issue 3600).
+    static var extendAlternatingRows: Bool {
+        get { flag("extendAlternatingRows", false) }
+        set { store(newValue, "extendAlternatingRows") }
+    }
+
     static var showCommandBar: Bool {
         get { flag("showCommandBar", true) }
         set { store(newValue, "showCommandBar") }
@@ -134,6 +141,12 @@ extension AppSettings {
     static var showStatusBar: Bool {
         get { flag("showStatusBar", true) }
         set { store(newValue, "showStatusBar") }
+    }
+
+    /// The free space of the folder's volume in the status bar, as Finder's shows it (issue 6074).
+    static var statusBarSpace: Bool {
+        get { flag("statusBarSpace", false) }
+        set { store(newValue, "statusBarSpace") }
     }
 
     /// The preview pane at the right of the list or under it.
@@ -345,6 +358,11 @@ extension SettingsContent {
                 icon: "rows-2",
                 control: .toggle(get: { AppSettings.alternatingRows }, set: { AppSettings.alternatingRows = $0 })),
             .card(
+                title: String(localized: "Extend stripes to empty space"),
+                detail: String(localized: "Fills the empty area below the last item in Details, Columns and List views when alternating row colors are on."),
+                icon: "rows-2",
+                control: .toggle(get: { AppSettings.extendAlternatingRows }, set: { AppSettings.extendAlternatingRows = $0 })),
+            .card(
                 title: String(localized: "Interface scale"),
                 detail: String(localized: "Everything in the window bigger or smaller: for a display set to a higher resolution than usual."),
                 icon: "zoom-in",
@@ -392,6 +410,10 @@ extension SettingsContent {
             .card(
                 title: String(localized: "Show the status bar"), detail: nil, icon: "panel-bottom",
                 control: .toggle(get: { AppSettings.showStatusBar }, set: { AppSettings.showStatusBar = $0 })),
+            .card(
+                title: String(localized: "Free space in the status bar"),
+                detail: String(localized: "How much room is left on the disk or network share the folder is on"), icon: "hard-drive",
+                control: .toggle(get: { AppSettings.statusBarSpace }, set: { AppSettings.statusBarSpace = $0 })),
             .card(
                 title: String(localized: "Preview pane position"), detail: nil, icon: "panel-right",
                 control: .choice(

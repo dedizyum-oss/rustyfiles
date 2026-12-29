@@ -6115,7 +6115,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     let on = shown("network");
                     move |_, cx| settings::update(cx, |s| show_section(s, "network", !on))
                 })),
-                sub(&pp, t!("God Mode"), Some(crate::god_mode::god_mode_note()), switch("sb-god", &pp, god_mode, move |_, cx| {
+                sub(&pp, t!("Tanrı Modu"), Some(crate::god_mode::god_mode_note()), switch("sb-god", &pp, god_mode, move |_, cx| {
                     settings::update(cx, |s| s.god_mode_entry = !god_mode)
                 })),
                 sub(&pp, t!("Etiketler"), None, switch("sb-tags", &pp, shown("tags"), {

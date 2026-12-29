@@ -1627,7 +1627,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Gelişmiş paylaşım ayarları", "Advanced sharing settings"),
     ("FTP ayarları", "FTP settings"),
     ("FTP bağlantıları", "FTP connections"),
-    ("God Mode", "God Mode"),
+    ("Tanrı Modu", "God Mode"),
     ("Buradaki ayarlara dikkat edin. Kendi düşen ağlamaz.", "Be careful with the settings in here. Whoever climbs in has only himself to blame."),
     ("Eşlenmiş ağ sürücüleri Sürücüler yerine Ağ bölümünde listelenir", "Mapped network drives are listed in the Network section instead of under Drives"),
     ("Sayılar kullanılan yerine boş alanı ve toplamı söyler", "The numbers give the free space and the total instead of the used space"),

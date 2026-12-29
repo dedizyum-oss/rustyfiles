@@ -1371,7 +1371,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("projects_on", "Projeler", Shown::Switch),
     ("sidebar_medium", "Kenar çubuğu satırları", Shown::Name),
     ("sidebar_network_drives_apart", "Ağ sürücüleri Ağ bölümünde", Shown::Switch),
-    ("god_mode_entry", "God Mode", Shown::Switch),
+    ("god_mode_entry", "Tanrı Modu", Shown::Switch),
     ("sidebar_rail", "Dar kenar çubuğu (yalnızca simgeler)", Shown::Switch),
     ("sidebar_rail_opens_on_hover", "Dar kenar çubuğu üzerine gelince açılsın", Shown::Switch),
     ("sidebar_recycle_place", "Geri Dönüşüm Kutusu'nun yeri", Shown::Name),

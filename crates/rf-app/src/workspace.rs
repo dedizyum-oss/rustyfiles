@@ -12656,9 +12656,9 @@ impl Workspace {
             col = col.child(self.sidebar_item("sb-net-all".into(), L::Network, p.text_secondary, t!("Ağ").to_string(), net, active, false, None, p, cx, &["network-workgroup", "network-server", "folder-remote"]));
             // God Mode (Windows' All Tasks folder), right under Network, while its switch in Settings is on
             if cx.global::<crate::settings::Settings>().god_mode_entry {
-                let god = Location::Shell { parsing: crate::god_mode::GOD_MODE.to_string(), name: t!("God Mode").to_string() };
+                let god = Location::Shell { parsing: crate::god_mode::GOD_MODE.to_string(), name: t!("Tanrı Modu").to_string() };
                 let active = cur == god;
-                let row = self.sidebar_item("sb-god".into(), L::Settings, p.text_secondary, t!("God Mode").to_string(), god, active, false, None, p, cx, &[]);
+                let row = self.sidebar_item("sb-god".into(), L::Settings, p.text_secondary, t!("Tanrı Modu").to_string(), god, active, false, None, p, cx, &[]);
                 col = col.child(div().id("sb-god-tip").tooltip(|_, cx| rf_ui::tooltip::label(crate::god_mode::god_mode_note(), cx)).child(row));
             }
             for (i, (name, target)) in network.into_iter().enumerate() {

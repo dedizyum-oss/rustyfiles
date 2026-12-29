@@ -63,9 +63,12 @@ pub(super) fn rec_line(when: When, date: &str, w: Words) -> String {
 
 /// Reads the recent documents and chooses the entries: the newest first, each once, only those still there. Each comes with its date
 /// written in the user's format (for an old one). Blocks (the disk, the shell thread): a worker thread.
-fn read_recs() -> Vec<(Pick, String)> {
+/// `removed`: what the user took off the recent items (here or on Home).
+fn read_recs(removed: &[(std::path::PathBuf, i64)]) -> Vec<(Pick, String)> {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let picks = startrecent::choose(startrecent::recent_candidates(), now_ms, startrecent::LIMIT, |ms| toasts::local_day(ms.div_euclid(1000)), startrecent::still_there);
+    let picks = startrecent::choose(startrecent::recent_candidates(|c| !startrecent::taken_off(c, removed)), now_ms, startrecent::LIMIT, |ms| toasts::local_day(ms.div_euclid(1000)), |c| {
+        !startrecent::taken_off(c, removed) && startrecent::still_there(c)
+    });
     if picks.is_empty() {
         return Vec::new();
     }
@@ -79,6 +82,17 @@ fn read_recs() -> Vec<(Pick, String)> {
         .collect()
 }
 
+const SEARCH_ROW_H: f32 = 34.0;
+const SEARCH_GAP: f32 = 12.0;
+
+/// Give the pins at least one row. On short screens the list scrolls within one row or gives way entirely.
+fn history_height(room: f32, count: usize, overview: bool) -> f32 {
+    let minimum = page::home_layout(0.0, 1, 0).height() + if overview { page::HEAD_H + page::SECTION_GAP + 42.0 } else { 0.0 };
+    let available = room - minimum - page::HEAD_H - SEARCH_GAP;
+    let rows = count.div_ceil(2).min(2).min((available / SEARCH_ROW_H).floor() as usize);
+    if rows == 0 { 0.0 } else { page::HEAD_H + SEARCH_ROW_H * rows as f32 + SEARCH_GAP }
+}
+
 fn heading(text: &'static str, color: Hsla) -> Div {
     div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(text)
 }
@@ -86,10 +100,14 @@ fn heading(text: &'static str, color: Hsla) -> Div {
 impl StartView {
     // ------------------------------------------------------------------ "Önerilenler": reading and using
 
-    /// When the panel is hidden: the pictures that stay in the cache (see [`keep_icon_on_hide`]).
-    pub(super) fn trim_icons_on_hide(&mut self) {
+    /// When the panel is hidden: the pictures that stay in the cache (see [`keep_icon_on_hide`]); evicted pictures are retired from
+    /// GPUI's sprite atlas.
+    pub(super) fn trim_icons_on_hide(&mut self, cx: &mut Context<Self>) {
+        // Let icons that exhausted retries during a transient shell stall try again on next open.
+        self.icons.forget_missing();
         let now: std::collections::HashSet<String> = self.recs.iter().filter_map(|e| if let Source::File(p) = &e.pick.source { Some(rec_key(p)) } else { None }).collect();
-        self.icons.retain(|k| keep_icon_on_hide(k, &now));
+        let evicted = self.icons.retain_returning(|k| keep_icon_on_hide(k, &now));
+        super::super::tray_strip::retire(evicted, cx);
     }
 
     /// Starts reading the recommended entries for this opening (the setting is read now). The entries of the last opening are put away
@@ -103,7 +121,13 @@ impl StartView {
             return;
         }
         self.recs_loaded = false;
-        let work = cx.background_spawn(async move { read_recs() });
+        self.read_recs_now(cx);
+    }
+
+    /// Reads the entries on a worker thread and shows them when they come; what is shown until then stays.
+    fn read_recs_now(&mut self, cx: &mut Context<Self>) {
+        let removed = cx.global::<Settings>().recent_removed.clone();
+        let work = cx.background_spawn(async move { read_recs(&removed) });
         self._recs_task = Some(cx.spawn(async move |this, cx| {
             let read = work.await;
             let _ = this.update(cx, |me, cx| {
@@ -139,26 +163,94 @@ impl StartView {
         }
     }
 
+    /// The menu of a recommended entry (right click, Menu key): a document's own rows, or the app menu for an app.
+    pub(super) fn open_rec_menu(&mut self, j: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        let Some(pick) = self.recs.get(j).map(|e| e.pick.clone()) else { return };
+        match pick.source {
+            Source::App(id) => self.open_menu(AppEntry { id, name: pick.name }, at, cx),
+            Source::File(path) => {
+                self.power = PowerMenu::Closed;
+                self.app_hi = 0;
+                self.app_menu = Some(AppMenu {
+                    app: AppEntry { id: String::new(), name: pick.name },
+                    at,
+                    location: None,
+                    can_pin_dock: false,
+                    pinned_dock: false,
+                    in_folder: false,
+                    file: Some(path),
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// A row of a recommended document's menu was chosen.
+    pub(super) fn file_menu_do(&mut self, item: AppMenuItem, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        match item {
+            AppMenuItem::Open => {
+                Self::open_in_shell(path);
+                self.finish(cx);
+            }
+            AppMenuItem::OpenWith | AppMenuItem::Properties => {
+                Self::let_it_come_forward();
+                // (on the shell's own thread, which lives on: the properties window is closed with the thread that opened it)
+                rf_win::sta::run(move |_| {
+                    let r = if item == AppMenuItem::OpenWith { rf_win::shell::open_with(&path) } else { rf_win::shell::properties(&path) };
+                    if let Err(e) = r {
+                        log::warn!("start: {item:?} of a recommended document: {e:#}");
+                    }
+                });
+                self.finish(cx);
+            }
+            AppMenuItem::Location => self.show_app_location(path, cx),
+            AppMenuItem::CopyPath => {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+                self.say(t!("Yol kopyalandı"), cx);
+            }
+            AppMenuItem::Forget => {
+                // the same list as Home's "Remove from recent items": the file stays, and so does Windows' own list
+                let at = crate::places::now_ms_pub();
+                crate::settings::update(cx, |s| {
+                    if let Some(e) = s.recent_removed.iter_mut().find(|(q, _)| *q == path) {
+                        e.1 = at;
+                    } else {
+                        s.recent_removed.push((path.clone(), at));
+                    }
+                });
+                self.recs.retain(|e| !matches!(&e.pick.source, Source::File(p) if *p == path));
+                self.spot = None;
+                // (an older document takes the free place)
+                self.read_recs_now(cx);
+            }
+            _ => {}
+        }
+    }
+
     // ------------------------------------------------------------------ the search field
 
     /// The search field at the top of the panel: a pill, 36 px high, with the keyboard in it. (While the island's glass has grown into
     /// the panel the field stands in the island's row instead and this room holds the header: `start_row.rs`.)
     pub(super) fn render_search_field(&mut self, pal: Palette, frost: bool, cx: &App) -> impl IntoElement {
+        let radius = rf_win::dock::layout::field_radius(page::SEARCH_H);
         let pill = h_flex()
             .h(px(page::SEARCH_H))
             .w_full()
             .px(px(14.))
             .gap_2()
             .items_center()
-            .rounded(px(page::SEARCH_RADIUS))
+            .rounded(px(radius))
             .bg(pal.field_fill().hsla())
             .border_1()
             .border_color(pal.separator().hsla())
             .relative()
             // the New Year's frost (seasonal.rs)
-            .children(frost.then(|| crate::seasonal::frost(page::SEARCH_RADIUS, pal.mix < 0.5)))
+            .children(frost.then(|| crate::seasonal::frost(radius, pal.mix < 0.5)))
             .child(Icon::new(L::Search).size(icon::MD).text_color(pal.text_secondary().hsla()))
-            .child(div().flex_1().min_w_0().text_size(px(14.)).child(crate::text_menu::input(&self.input).appearance(false).font_family(rf_ui::theme::system_font(cx))));
+            .child(div().flex_1().min_w_0().text_size(px(14.)).child(crate::text_menu::input(&self.input).appearance(false).font_family(crate::dock::host::dock_input_font(cx))));
         div().flex_shrink_0().px(px(page::SIDE_PAD)).pt(px(page::TOP_PAD)).child(pill)
     }
 
@@ -201,7 +293,7 @@ impl StartView {
         v_flex()
             .id(("pin", i))
             .relative()
-            .w(px(CELL_W))
+            .w(px(self.dims.cell))
             .h(px(page::TILE_H))
             .flex_shrink_0()
             .items_center()
@@ -213,7 +305,7 @@ impl StartView {
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
             .child(icon)
             // the name under the icon: up to two centred lines
-            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).child(app.name.clone()))
+            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_ellipsis().child(app.name.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.click_allowed() {
                     this.launch_app(a1.clone(), cx)
@@ -234,8 +326,62 @@ impl StartView {
         if let Some(f) = self.folder_at(i).cloned() {
             return Some(self.folder_tile(i, &f, pal, theme, cx));
         }
-        let app = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned()?;
+        let app = self.pin_cells.get(i).and_then(|&a| self.pin_apps.get(a)).cloned()?;
         Some(self.pin_tile(i, &app, pal, theme, cx))
+    }
+
+    fn recent_searches(&self, height: f32, pal: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let text = pal.text().hsla();
+        let secondary = pal.text_secondary().hsla();
+        let hover = pal.hover_fill().hsla();
+        let clear = div().id("clear-start-searches").cursor_pointer().px(px(8.)).py(px(4.)).rounded(px(6.))
+            .text_size(px(12.)).text_color(secondary).hover(move |s| s.bg(hover).text_color(text))
+            .child(t!("Tümünü temizle"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !this.live() { return; }
+                crate::settings::update(cx, |s| s.start_search_history.clear());
+                this.focus_field(window, cx);
+                this.quiet();
+            }));
+        let header = h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between()
+            .child(heading(t!("Son aramalar"), text)).child(clear);
+        let mut list = v_flex().id("start-recent-searches").w_full().flex_1().min_h_0().overflow_y_scroll();
+        for (row, pair) in cx.global::<Settings>().start_search_history.chunks(2).take(5).enumerate() {
+            let mut line = h_flex().w_full().h(px(SEARCH_ROW_H)).flex_shrink_0().gap(px(8.));
+            for (column, query) in pair.iter().enumerate() {
+                let i = 2 * row + column;
+                let repeat = query.clone();
+                let remove = query.clone();
+                let label = query.clone();
+                let run = h_flex().id(("start-repeat", i)).flex_1().min_w_0().h_full().items_center().gap_2().px(px(8.))
+                    .rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(hover))
+                    .child(Icon::new(L::Clock).size(icon::SM).text_color(secondary))
+                    .child(div().min_w_0().truncate().child(query.clone()))
+                    .tooltip(move |_, cx| rf_ui::tooltip::text(label.clone(), cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.live() { return; }
+                        // Repeat the search using today's results. Never launch an old target on a history click.
+                        this.input.update(cx, |s, cx| s.set_value(repeat.clone(), window, cx));
+                        this.on_query_changed(cx);
+                        this.focus_field(window, cx);
+                        this.quiet();
+                    }));
+                let forget = h_flex().id(("start-forget", i)).w(px(28.)).h(px(28.)).items_center().justify_center()
+                    .rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(hover))
+                    .child(Icon::new(L::X).size(icon::XS).text_color(secondary))
+                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Listeden kaldır"), cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.live() { return; }
+                        crate::settings::update(cx, |s| s.start_search_history.retain(|q| q != &remove));
+                        this.focus_field(window, cx);
+                        this.quiet();
+                    }));
+                line = line.child(h_flex().flex_1().min_w_0().h_full().items_center().child(run).child(forget));
+            }
+            if pair.len() == 1 { line = line.child(div().flex_1()); }
+            list = list.child(line);
+        }
+        v_flex().h(px(height)).pb(px(SEARCH_GAP)).flex_shrink_0().child(header).child(list)
     }
 
     pub(super) fn render_home(&mut self, pal: Palette, theme: ThemePalette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -261,6 +407,13 @@ impl StartView {
         // (and a panel that has given up its own bottom row to the island's row has the height it had: the layout counts the row back in)
         let panel_h = f32::from(window.viewport_size().height) - crate::dock::grow_host::extra_bottom(cx) + crate::dock::grow_host::own_row_given_up(cx);
         let room = page::page_room(panel_h, self.notice.is_some());
+        let s = cx.global::<Settings>();
+        let count = if s.dock_search_history { s.start_search_history.len() } else { 0 };
+        let history = history_height(room, count, self.overview);
+        let room = room - history;
+        // (an app started while the panel is open widens the middle island: the panel is placed again with the width that is left, and its
+        // tiles go by the same one)
+        self.dims = super::dims(cx);
         let layout = if self.overview { page::overview_layout_in(self.dims, room, pins) } else { page::home_layout_in(self.dims, room, pins, for_layout) };
         self.layout = layout;
         self.grid_page = page::clamp_page(self.grid_page, layout.pages);
@@ -304,9 +457,9 @@ impl StartView {
             }
             // held on the middle of another tile: that tile is marked (the app goes into its folder); else the cell it would land in
             if let Some((col, row)) = self.onto_cell() {
-                grid = grid.child(div().absolute().left(px(col * CELL_W + 6.0)).top(px(row * page::TILE_H + 4.0)).w(px(CELL_W - 12.0)).h(px(page::TILE_H - 8.0)).rounded(px(10.)).border_2().border_color(theme.accent).bg(hover));
+                grid = grid.child(div().absolute().left(px(col * self.dims.cell + 6.0)).top(px(row * page::TILE_H + 4.0)).w(px(self.dims.cell - 12.0)).h(px(page::TILE_H - 8.0)).rounded(px(10.)).border_2().border_color(theme.accent).bg(hover));
             } else if let Some((col, row)) = self.landing_cell() {
-                grid = grid.child(div().absolute().left(px(col * CELL_W)).top(px(row * page::TILE_H)).w(px(CELL_W)).h(px(page::TILE_H)).rounded(px(8.)).bg(hover));
+                grid = grid.child(div().absolute().left(px(col * self.dims.cell)).top(px(row * page::TILE_H)).w(px(self.dims.cell)).h(px(page::TILE_H)).rounded(px(8.)).bg(hover));
             }
             for (local, &i) in shown.iter().enumerate() {
                 if i == held {
@@ -314,7 +467,7 @@ impl StartView {
                 }
                 let (col, row) = self.slide_cell(local, now);
                 let Some(tile) = self.grid_tile(i, pal, theme, cx) else { continue };
-                grid = grid.child(tile.absolute().left(px(col * CELL_W)).top(px(row * page::TILE_H)));
+                grid = grid.child(tile.absolute().left(px(col * self.dims.cell)).top(px(row * page::TILE_H)));
             }
         } else {
             for row in shown.chunks(self.dims.cols) {
@@ -397,6 +550,7 @@ impl StartView {
                                     this.activate_rec(j, if ev.modifiers().control { How::ShowInFolder } else { How::Open }, cx)
                                 }
                             }))
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_rec_menu(j, ev.position, cx)))
                             // a press that moves is a real file drag (a file only: an app among the recommended has nothing to drop)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -422,6 +576,7 @@ impl StartView {
             .size_full()
             .px(px(PAD))
             .when(folder_open, |d| d.opacity(0.08))
+            .when(history > 0.0, |d| d.child(self.recent_searches(history, pal, cx)))
             .when(!self.overview || pins > 0, |d| d
                 .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Sabitlenenler"), text))
                     .when(!self.overview, |h| h.child(self.page_button("start-all", t!("Tümü"), false, pal, theme, cx, |this, window, cx| this.set_page(Page::All, window, cx)))))
@@ -464,9 +619,10 @@ impl StartView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_secondary().hsla())
                             .child(h)
-                            .when(overview, |d| d.rounded(px(6.))
-                                .hover(move |s| s.bg(hover)).cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| this.open_alphabet(window, cx))))
+                            .rounded(px(6.))
+                            .hover(move |s| s.bg(hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| this.open_alphabet(window, cx)))
                             .into_any_element(),
                         Row::App(ai) => {
                             let Some(app) = this.apps.get(ai).cloned() else { return div().h(px(ROW_H)).into_any_element() };
@@ -638,6 +794,37 @@ mod tests {
         assert_eq!(avatar_px(1.5), 42);
         assert_eq!(avatar_px(2.0), 56);
         assert_eq!(avatar_px(0.0), 28, "a scale that was not read is 100 %");
+    }
+
+    #[test]
+    fn recent_searches_leave_room_for_the_pins_and_take_no_room_when_empty() {
+        use super::{history_height, page};
+        assert_eq!(history_height(720., 0, false), 0.);
+        assert_eq!(history_height(200., 10, false), 0.);
+        assert!(history_height(720., 1, false) > 0.);
+        assert_eq!(history_height(720., 4, false), history_height(720., 10, false));
+        for room in [380., 480., 600., 720.] {
+            let history = history_height(room, 10, false);
+            assert!(page::home_layout(room - history, 20, 6).height() + history <= room);
+        }
+    }
+
+    #[test]
+    fn start_searches_are_opt_in_and_separate_from_file_searches() {
+        use crate::settings::Settings;
+        let mut s = Settings::parse_lenient_pub("search_history = ['folder']").unwrap();
+        assert!(!s.dock_search_history && s.start_search_history.is_empty());
+        s.dock_search_history = true;
+        for i in 0..12 {
+            crate::workspace::remember_search(&mut s.start_search_history, &format!("app{i}"));
+        }
+        crate::workspace::remember_search(&mut s.start_search_history, " APP5 ");
+        let back = Settings::parse_lenient_pub(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.dock_search_history);
+        assert_eq!(back.search_history, ["folder"]);
+        assert_eq!(back.start_search_history.len(), 10);
+        assert_eq!(back.start_search_history[0], "APP5");
+        assert_eq!(back.start_search_history[1], "app11");
     }
 
     #[test]

@@ -212,6 +212,7 @@ pub(crate) fn read_link(path: &Path) -> Option<LinkFacts> {
         let mut fd = WIN32_FIND_DATAW::default();
         let _ = link.GetPath(&mut buf, &mut fd, 0);
         let target = PathBuf::from(crate::wide::from_wide(&buf));
+        let target = super::msilink::program_behind(path, &target).unwrap_or(target);
         buf.fill(0);
         let _ = link.GetArguments(&mut buf);
         let args = crate::wide::from_wide(&buf);
@@ -477,6 +478,16 @@ pub struct PinReport {
     pub app: Option<PinnedApp>,
 }
 
+impl PinReport {
+    /// A shortcut of the pin folder that could not be read at all. A Store app's pin whose package is gone has no facts either, but it
+    /// was read: Windows' list names it and the package is not installed (`Dead::TargetGone`). Counting it as unreadable made the dock
+    /// refuse every pin for good on a PC whose only taskbar pin was such an app (Discord, 1.3.4-beta.3: "Pin to the dock does nothing",
+    /// the log saying "unreadable shortcuts: 1 ... TaskbarUnavailable" on every try).
+    pub fn unreadable(&self) -> bool {
+        self.facts.is_none() && self.fate == Fate::Dead(Dead::NoTarget)
+    }
+}
+
 fn pinned_from_link(path: &Path, name: &str, f: &LinkFacts, fate: &Fate) -> PinnedApp {
     let aumid = f.aumid.as_deref().map(str::to_lowercase);
     let packaged_id = f.aumid.as_deref().filter(|id| looks_packaged(id) && f.target.as_os_str().is_empty());
@@ -487,7 +498,9 @@ fn pinned_from_link(path: &Path, name: &str, f: &LinkFacts, fate: &Fate) -> Pinn
     };
     // an icon of its own: another file, or another icon of the same program than its first (a file the shortcut names that does
     // not exist is not one: the program's own icon is the best left)
-    let icon_there = !f.icon_file.is_empty() && Path::new(&f.icon_file).exists();
+    // (nor is one on another computer looked for: `folder_custom::icon_on_another_computer`)
+    let icon_file = Path::new(&f.icon_file);
+    let icon_there = !f.icon_file.is_empty() && !crate::folder_custom::icon_on_another_computer(icon_file, None) && icon_file.exists();
     let own_icon = icon_there && (f.icon_index != 0 || !f.icon_file.eq_ignore_ascii_case(&f.target.to_string_lossy()));
     let icon = if let Some(id) = packaged_id {
         IconSource::Packaged(id.to_string())
@@ -813,6 +826,14 @@ mod tests {
         LinkFacts { target: PathBuf::from(target), ..Default::default() }
     }
 
+    #[test]
+    fn a_removed_store_apps_pin_is_not_an_unreadable_shortcut() {
+        let report = |file: &str, facts: Option<LinkFacts>, fate: Fate| PinReport { file: file.into(), facts, fate, app: None };
+        assert!(report("Broken.lnk", None, Fate::Dead(Dead::NoTarget)).unreadable(), "a shortcut that could not be read");
+        assert!(!report("Gone.App_8wekyb3d8bbwe!App", None, Fate::Dead(Dead::TargetGone)).unreadable(), "a Store app that was removed was read: it is gone");
+        assert!(!report("Old.lnk", Some(facts(r"C:\Gone\old.exe")), Fate::Dead(Dead::TargetGone)).unreadable(), "a shortcut to a removed program was read");
+    }
+
     const PS26: &str = r"C:\Program Files\Adobe\Adobe Photoshop 2026\Photoshop.exe";
     const PS27: &str = r"C:\Program Files\Adobe\Adobe Photoshop 2027\Photoshop.exe";
     const AI26: &str = r"C:\Program Files\Adobe\Adobe Illustrator 2026\Support Files\Contents\Windows\Illustrator.exe";
@@ -895,6 +916,19 @@ mod tests {
         // Task Manager's expanded location exists
         let tm = LinkFacts { target: PathBuf::from(r"C:\WINDOWS\system32\taskmgr.exe"), icon_file: r"C:\WINDOWS\system32\Taskmgr.exe".into(), icon_index: -30651, ..Default::default() };
         assert_eq!(fate_of(&tm, &FakeDisk::with(&[r"C:\WINDOWS\system32\taskmgr.exe"])), Fate::Alive);
+    }
+
+    #[test]
+    fn an_icon_file_on_another_computer_is_not_looked_for() {
+        // `\\.\C:\...` is there on this disk and is refused by the same rule as a share, so the test needs no network
+        let target = r"C:\Windows\System32\notepad.exe";
+        for (icon, taken) in [(r"C:\Windows\System32\shell32.dll", true), (r"\\.\C:\Windows\System32\shell32.dll", false)] {
+            assert!(Path::new(icon).exists(), "{icon}");
+            let f = LinkFacts { target: PathBuf::from(target), icon_file: icon.into(), icon_index: 3, ..Default::default() };
+            let p = pinned_from_link(Path::new(r"C:\pins\n.lnk"), "N", &f, &Fate::Alive);
+            let own = IconSource::Resource { file: PathBuf::from(icon), index: 3 };
+            assert_eq!(p.icon, if taken { own } else { IconSource::File(PathBuf::from(target)) });
+        }
     }
 
     #[test]
